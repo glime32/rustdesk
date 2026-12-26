@@ -62,6 +62,13 @@ xfer() {
   stop
   echo "xfer name=$n ctl=$c host=$h dir=$dir mb=$MB transport=${tr:-none} $res sha=$sha discarded_here=$disc$cap" | tee -a "$OUT/xfer.txt"
 }
+if [ "${MODE:-}" = three ]; then
+  # three builds send to the 1.5.5 host, the order rotating
+  V=(base nop4 combo)
+  for r in $(seq $ROUNDS); do for k in 0 1 2; do v=${V[$(( (r + k) % 3 ))]}; xfer up-$v-$r $v r155 up; done; done
+  docker rm -f ctl > /dev/null 2>&1
+  echo "transfers: $(grep -c '^xfer' "$OUT/xfer.txt"), over WebRTC: $(grep -c 'transport=WebRTC' "$OUT/xfer.txt")"; exit 0
+fi
 if [ "${MODE:-}" = uponly ]; then
   # this runner sends to the 1.5.5 host only; the build that goes first alternates
   for r in $(seq $ROUNDS); do
