@@ -1,0 +1,144 @@
+# Throwaway: file transfers across the internet between this runner and hosts on another machine, one of them the
+# released 1.5.5, to compare two revisions of the WebRTC fork as the sender. The other machine's address and key arrive
+# encrypted and the results leave encrypted (see e2e/wan/secret.sh). Nothing is signed or published.
+name: wan transfer comparison
+
+on:
+  push:
+    branches: [e2e/p4-wan]
+    paths: [e2e/wan/RUN]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  RD_REF: "1037c225a18fc903b8c1e4fd46cf2b5effaf16e2"
+  HBB_REF: "780efae1118f9120526d54fdd69061b8a27be5c8"
+  CI_RUN: "51957250595"
+  BASE_RUN: "51965701625"
+  OLD_REV: "e4e17990ea8342192d7164d3a8cadc48ef083d5b"
+  COMBO_REV: "1593d26faa84dde500723fa97acaf9ac5362cb28"
+  OLD_DEB: https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb
+  OLD_DEB_SHA256: 351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ env.RD_REF }}
+          submodules: recursive
+
+      - name: Restore bridge files from the master CI run
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+          run-id: ${{ env.CI_RUN }}
+          github-token: ${{ github.token }}
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential clang libclang-dev cmake nasm pkg-config git curl ca-certificates \
+            libgtk-3-dev libxdo-dev libpulse-dev libasound2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libva-dev libvdpau-dev \
+            libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxfixes-dev libxrandr-dev libxtst-dev \
+            libvpx-dev libyuv-dev libopus-dev libaom-dev libpam0g-dev libdbus-1-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+
+      - name: Pin the revisions
+        run: |
+          set -euo pipefail
+          sed -i "s/$OLD_REV/$COMBO_REV/g" Cargo.toml Cargo.lock
+          test "$(grep -c "rev = \"$COMBO_REV\"" Cargo.toml)" = 3
+          git -C libs/hbb_common fetch -q --depth 2 https://github.com/rustdesk/hbb_common.git "$HBB_REF"
+          git -C libs/hbb_common checkout -q "$HBB_REF"
+          echo "hbb_common $(git -C libs/hbb_common rev-parse --short HEAD), one commit on $(git -C libs/hbb_common rev-parse --short HEAD~1)"
+          grep -n "set_dtls_replay_protection_window" libs/hbb_common/src/webrtc.rs
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pc"
+          printf 'prefix=/usr\nlibdir=${prefix}/lib/x86_64-linux-gnu\nincludedir=${prefix}/include\nName: libyuv\nDescription: libyuv\nVersion: 0\nLibs: -L${libdir} -lyuv\nCflags: -I${includedir}\n' > "$RUNNER_TEMP/pc/libyuv.pc"
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/pc" CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_INCREMENTAL=0
+          cargo +1.75 build --locked --lib --release --features flutter,unix-file-copy-paste,linux-pkg-config 2>&1 | grep -v "^\s*Compiling\|Downloaded\|Downloading" | tail -40
+          grep -A2 '^name = "webrtc-sctp"' Cargo.lock | cut -c1-110 || true
+          mkdir out; cp target/release/liblibrustdesk.so out/librustdesk-combo.so
+          sha256sum out/*.so | cut -c1-16
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: lib-combo
+          path: out
+          retention-days: 1
+
+  wan:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        n: [w1, w2, w3]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Key for the secret
+        run: bash e2e/wan/secret.sh keygen "$RUNNER_TEMP/s"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pubkey-${{ matrix.n }}
+          path: ${{ runner.temp }}/s/pub.pem
+          retention-days: 1
+
+      - name: Builds
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/w"; mkdir -p "$W/app-r155" "$W/app-base"
+          curl -fsSL -o "$W/old.deb" "$OLD_DEB"; echo "$OLD_DEB_SHA256  $W/old.deb" | sha256sum -c -
+          dpkg-deb -x "$W/old.deb" "$W/app-r155"
+          gh run download "$CI_RUN" -R "$GITHUB_REPOSITORY" -n rustdesk-1.5.5-x86_64.deb -D "$W/ci"
+          gh run download "$BASE_RUN" -R "$GITHUB_REPOSITORY" -n lib-base -D "$W/lb"
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n lib-combo -D "$W/lc"
+          dpkg-deb -x "$(find "$W/ci" -name '*.deb' | head -1)" "$W/app-base"
+          cp -a "$W/app-base" "$W/app-combo"
+          cp -f "$W/lb/librustdesk-base.so" "$W/app-base/usr/share/rustdesk/lib/librustdesk.so"
+          cp -f "$W/lc/librustdesk-combo.so" "$W/app-combo/usr/share/rustdesk/lib/librustdesk.so"
+          sha256sum "$W"/app-*/usr/share/rustdesk/lib/librustdesk.so | cut -c1-16
+          test "$(sha256sum "$W"/app-*/usr/share/rustdesk/lib/librustdesk.so | cut -c1-64 | sort -u | wc -l)" = 3
+
+      - name: Wait for the secret
+        run: |
+          set -euo pipefail
+          S="$RUNNER_TEMP/s"
+          bash e2e/wan/secret.sh wait "$S" "${{ matrix.n }}"
+          while IFS= read -r l; do [ -n "$l" ] && echo "::add-mask::$l"; done < "$S/secret.txt"
+
+      - name: Transfers
+        run: bash e2e/wan/h/wan.sh "$RUNNER_TEMP/s/secret.txt" "$RUNNER_TEMP/w" "$RUNNER_TEMP/out" "${{ matrix.n }}"
+
+      - name: Seal
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          bash e2e/wan/secret.sh seal "$RUNNER_TEMP/out" "$RUNNER_TEMP/sealed"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: results-${{ matrix.n }}
+          path: ${{ runner.temp }}/sealed
+          retention-days: 1
