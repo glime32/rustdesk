@@ -62,6 +62,15 @@ xfer() {
   stop
   echo "xfer name=$n ctl=$c host=$h dir=$dir mb=$MB transport=${tr:-none} $res sha=$sha discarded_here=$disc$cap" | tee -a "$OUT/xfer.txt"
 }
+if [ "${MODE:-}" = uponly ]; then
+  # this runner sends to the 1.5.5 host only; the build that goes first alternates
+  for r in $(seq $ROUNDS); do
+    if [ $((r % 2)) = 1 ]; then o="base combo"; else o="combo base"; fi
+    for v in $o; do xfer up-$v-$r $v r155 up; done
+  done
+  docker rm -f ctl > /dev/null 2>&1
+  echo "transfers: $(grep -c '^xfer' "$OUT/xfer.txt"), over WebRTC: $(grep -c 'transport=WebRTC' "$OUT/xfer.txt")"; exit 0
+fi
 for r in $(seq $ROUNDS); do
   xfer up-base-$r base r155 up; xfer up-combo-$r combo r155 up
   xfer down-base-$r r155 base down; xfer down-combo-$r r155 combo down
